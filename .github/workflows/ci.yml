@@ -10,6 +10,11 @@ jobs:
   test:
     name: Build, Unit Tests & Evals
     runs-on: ubuntu-latest
+    env:
+      QUICKDROP_DEMO_MODE: "true"
+      QUICKDROP_ENABLE_TEST_RESET: "true"
+      PROVIDER_CHAOS: "off"
+      LLM_PROVIDER: offline
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,21 +34,14 @@ jobs:
         run: |
           python -m unittest discover tests
 
-      - name: Start services with Docker Compose
-        run: |
-          docker compose up --build -d
+      - name: Build and wait for healthy services
+        run: docker compose up --build --wait --wait-timeout 90
 
-      - name: Wait for services to become healthy
+      - name: Run PostgreSQL concurrency tests
         run: |
-          echo "Waiting for app to become ready on http://localhost:8000/health..."
-          for i in {1..30}; do
-            if curl -s http://localhost:8000/health | grep -q "ok"; then
-              echo "App is healthy and responsive!"
-              break
-            fi
-            echo "Waiting for services ($i/30)..."
-            sleep 2
-          done
+          docker compose exec -T \
+            -e QUICKDROP_TEST_POSTGRES_URL=postgresql+asyncpg://quickdrop:quickdrop@postgres:5432/quickdrop_db \
+            app python -m unittest discover -s tests -p test_postgres_concurrency.py -v
 
       - name: Run Evals (24 Scenarios)
         run: |

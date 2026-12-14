@@ -3,6 +3,8 @@ import csv
 from pathlib import Path
 from datetime import datetime
 from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import Rider, Trip, PayoutLine
 
@@ -45,70 +47,75 @@ async def seed_data(session: AsyncSession):
                 session.add_all(riders)
                 await session.commit()
 
-    # Ensure existing riders have phone numbers populated
-    riders_without_phone = (await session.scalars(select(Rider).where(Rider.phone_number.is_(None)))).all()
-    if riders_without_phone:
-        for r in riders_without_phone:
-            num_part = int(r.rider_id[1:]) if r.rider_id.startswith("R") and r.rider_id[1:].isdigit() else 1
-            r.phone_number = f"9800000{num_part:03d}"
+    # Backfill historical demo databases from the same fixture used for fresh riders.
+    riders_path = DATA_DIR / "riders.csv"
+    if riders_path.exists():
+        with riders_path.open(encoding="utf-8") as source:
+            phones = {
+                normalize_rider_id(row["rider_id"]): row.get("phone_number", "").strip()
+                for row in csv.DictReader(source)
+            }
+        riders_without_phone = (
+            await session.scalars(select(Rider).where(Rider.phone_number.is_(None)))
+        ).all()
+        for rider in riders_without_phone:
+            rider.phone_number = phones.get(rider.rider_id) or None
         await session.commit()
 
-    # 2. Seed trips (if empty) - deduplicating and normalizing distance/rider_id
-    trip_count = await session.scalar(select(func.count()).select_from(Trip))
-    if not trip_count or trip_count == 0:
-        trips_path = DATA_DIR / "trips.csv"
-        if trips_path.exists():
-            with open(trips_path, "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                seen_trips = set()
-                trips = []
-                for row in reader:
-                    tid = row["trip_id"].strip()
-                    if tid in seen_trips:
-                        continue
-                    seen_trips.add(tid)
-                    rid = normalize_rider_id(row["rider_id"])
-                    d_km = float(row["distance_km"].strip())
-                    if d_km > 50.0:
-                        d_km = d_km / 1000.0
+    # Import newly appended fixture records in one transaction, preserving existing data.
+    await append_fixture_rows(session, Trip, Trip.trip_id, trip_rows())
+    await append_fixture_rows(session, PayoutLine, PayoutLine.line_id, payout_rows())
+    await session.commit()
 
-                    trips.append(
-                        Trip(
-                            trip_id=tid,
-                            rider_id=rid,
-                            started_at=datetime.fromisoformat(row["started_at"].strip().replace("Z", "+00:00")),
-                            status=row["status"].strip(),
-                            distance_km=d_km,
-                            surge_multiplier=float(row["surge_multiplier"].strip()),
-                        )
-                    )
-                session.add_all(trips)
-                await session.commit()
 
-    # 3. Seed payout lines (if empty)
-    payout_count = await session.scalar(select(func.count()).select_from(PayoutLine))
-    if not payout_count or payout_count == 0:
-        payouts_path = DATA_DIR / "payout_lines.csv"
-        if payouts_path.exists():
-            with open(payouts_path, "r", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                seen_lines = set()
-                lines = []
-                for row in reader:
-                    lid = row["line_id"].strip()
-                    if lid in seen_lines:
-                        continue
-                    seen_lines.add(lid)
-                    rid = normalize_rider_id(row["rider_id"])
-                    lines.append(
-                        PayoutLine(
-                            line_id=lid,
-                            payout_date=datetime.strptime(row["payout_date"].strip(), "%Y-%m-%d").date(),
-                            rider_id=rid,
-                            line_type=row["line_type"].strip(),
-                            trip_id=row["trip_id"].strip() if row["trip_id"].strip() else None,
-                            amount=int(row["amount"].strip()),
-                        )
-                    )
-                session.add_all(lines)
-                await session.commit()
+async def append_fixture_rows(session, model, key, rows):
+    seen = set(await session.scalars(select(key)))
+    missing = []
+    for row in rows:
+        row_id = row[key.key]
+        if row_id not in seen:
+            missing.append(row)
+            seen.add(row_id)
+    if not missing:
+        return
+
+    insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = insert(model).on_conflict_do_nothing(index_elements=[key])
+    for start in range(0, len(missing), 500):
+        await session.execute(statement, missing[start:start + 500])
+
+
+def trip_rows():
+    path = DATA_DIR / "trips.csv"
+    if not path.exists():
+        return
+    with path.open(encoding="utf-8", newline="") as source:
+        for row in csv.DictReader(source):
+            distance_km = float(row["distance_km"].strip())
+            # The original demo export contains meter values beginning at 800.
+            if distance_km >= 800:
+                distance_km /= 1000
+            yield {
+                "trip_id": row["trip_id"].strip(),
+                "rider_id": normalize_rider_id(row["rider_id"]),
+                "started_at": datetime.fromisoformat(row["started_at"].strip().replace("Z", "+00:00")),
+                "status": row["status"].strip(),
+                "distance_km": distance_km,
+                "surge_multiplier": float(row["surge_multiplier"].strip()),
+            }
+
+
+def payout_rows():
+    path = DATA_DIR / "payout_lines.csv"
+    if not path.exists():
+        return
+    with path.open(encoding="utf-8", newline="") as source:
+        for row in csv.DictReader(source):
+            yield {
+                "line_id": row["line_id"].strip(),
+                "payout_date": datetime.strptime(row["payout_date"].strip(), "%Y-%m-%d").date(),
+                "rider_id": normalize_rider_id(row["rider_id"]),
+                "line_type": row["line_type"].strip(),
+                "trip_id": row["trip_id"].strip() or None,
+                "amount": int(row["amount"].strip()),
+            }

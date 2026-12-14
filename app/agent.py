@@ -6,13 +6,13 @@ from typing import Dict, Any, List, Optional, Tuple
 try:
     from sqlalchemy import select, and_
     from sqlalchemy.ext.asyncio import AsyncSession
-    from app.models import Rider, Trip, PayoutLine, OpsItem, TraceStep
-    from app.payswift_client import payswift_client
+    from app.models import AutoSettlement, Trip, PayoutLine, OpsItem, TraceStep
+    from app.settlements import plan_settlements
 except ImportError:
     select = and_ = None
     AsyncSession = Any
-    Rider = Trip = PayoutLine = OpsItem = TraceStep = None
-    payswift_client = None
+    AutoSettlement = Trip = PayoutLine = OpsItem = TraceStep = None
+    plan_settlements = None
 from app.policy_engine import (
     to_ist,
     to_ist_date,
@@ -23,11 +23,30 @@ from app.policy_engine import (
     DisputeAuditResult,
 )
 from app.config import settings
+from app.dispute_dates import DATE_PATTERN, explicit_dates
 from app.llm import generate_response_with_llm, classify_intent_with_llm
 
 logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
+ACKNOWLEDGMENT = re.compile(
+    r"o+k+(?:a+y+)?|k|okie|alright|all right|sure|yes|no|yep|nope|got it|understood|noted|"
+    r"(?:theek|thik|tik) hai|haan|han|nahi|achha|accha|ji|okay ji|ठीक है|हाँ|जी"
+)
+THANKS = re.compile(r"(?:(?:ok|okay) )?(?:thanks(?: a lot)?|thank you(?: so much)?|thx|shukriya|dhanyavaad|धन्यवाद)")
+PAYOUT_TOPIC = re.compile(
+    r"\b(?:payouts?|payments?|paid|pay|fares?|earnings?|balance|money|paise?|paisa|rupay|rupees?|"
+    r"surge|incentives?|bonus|penalt(?:y|ies)|deductions?|refunds?|cancell?\w*)\b|₹", re.I
+)
+DISPUTE_SIGNAL = re.compile(
+    r"(?<!no )(?<!not )\b(?:missing|wrong|incorrect|unpaid|underpaid|shortfall|galat|kam|deduct(?:ed|ion|ions)?|"
+    r"kata|kati|kat gaya|double|duplicate|nahi|nhi|nahin|issue|problem|dikkat|got only|"
+    r"not (?:paid|received|credited)|didn['’]t (?:get|receive)|did not (?:get|receive))\b", re.I
+)
+RECHECK = re.compile(r"\b(?:dobara check|check again|review again|recheck)\b")
+RUPEE_REFERENCE = re.compile(r"₹|\brs(?=\b|\d)|\b(?:inr|rupees?|rupaye?|rupay)\b|रुपए|रुपये|रुपया|रूपए", re.I)
+SHORTFALL = re.compile(r"\b(?:bach[aei]|baaki|baki|baqi|pending|outstanding|remaining|left|owed|short)\b|बच[ेाी]?|बाकी|कम|नहीं मिले", re.I)
+HINDI_WORD = re.compile(r"\b(?:bhai|mera|mere|maine|aaya|aaye|mila|kal|galat|kam|hai|karo|dobara|nahi|nhi|wala|ko)\b")
 
 def _make_json_safe(obj: Any) -> Any:
     if isinstance(obj, (datetime, date)):
@@ -52,6 +71,9 @@ class AgentOrchestrator:
         output_data: Any,
         timestamp: Optional[datetime] = None,
     ):
+        if timestamp is not None and timestamp.tzinfo is not None:
+            # SQLite stores wall time without the offset, so use UTC for all trace rows.
+            timestamp = timestamp.astimezone(timezone.utc)
         step = TraceStep(
             rider_id=rider_id,
             at=timestamp or datetime.now(timezone.utc),
@@ -67,16 +89,18 @@ class AgentOrchestrator:
         self,
         session: AsyncSession,
         rider_id: str,
-        incoming_text: str,
         base_reply: str,
         context_notes: str,
         recv_dt: datetime,
+        *,
+        reply_name: str = "send_reply",
+        conversation_id: str | None = None,
+        follow_up_topics: tuple[str, ...] = (),
+        ride_scope: dict[str, list[str]] | None = None,
+        use_model: bool = True,
     ) -> str:
-        final_reply, trace_info = await generate_response_with_llm(
-            rider_id=rider_id,
-            rider_message=incoming_text,
-            factual_summary=context_notes,
-            default_reply=base_reply,
+        final_reply, trace_info = (
+            await generate_response_with_llm(base_reply) if use_model else (base_reply, None)
         )
         if trace_info:
             await self.log_trace(
@@ -92,12 +116,40 @@ class AgentOrchestrator:
             session=session,
             rider_id=rider_id,
             step_type="reply",
-            name="send_reply",
-            input_data=None,
+            name=reply_name,
+            input_data={
+                "context": context_notes, "conversation_id": conversation_id,
+                "topics": follow_up_topics, "ride_scope": ride_scope,
+            },
             output_data=final_reply,
             timestamp=recv_dt,
         )
         return final_reply
+
+    async def recent_reply(self, session, rider_id, recv_dt, conversation_id):
+        reply = await session.scalar(
+            select(TraceStep).where(TraceStep.rider_id == rider_id, TraceStep.type == "reply")
+            .order_by(TraceStep.id.desc()).limit(1)
+        )
+        if (
+            reply
+            and (reply.input or {}).get("conversation_id") == conversation_id
+            and timedelta(0) <= to_ist(recv_dt) - to_ist(reply.at) <= timedelta(minutes=10)
+        ):
+            return reply
+        return None
+
+    async def request_ride_details(self, session, rider_id, recv_dt, conversation_id, entities, reply):
+        return await self.log_and_return_reply(
+            session, rider_id, reply, "Asked for a matching ride ID and date before auditing a shortfall.",
+            recv_dt, reply_name="ride_details_requested", conversation_id=conversation_id,
+            follow_up_topics=tuple(topic for topic in ("has_penalty", "has_surge") if entities[topic]),
+            ride_scope={
+                "trip_ids": entities["trip_ids"],
+                "dates": [day.isoformat() for day in entities["dates"]],
+            },
+            use_model=False,
+        )
 
     async def fetch_payout_summary(
         self,
@@ -288,38 +340,25 @@ class AgentOrchestrator:
 
         # 2. Check "kal" (1 day back), "parso" / "parson" (2 days back), "narso" (3 days back)
         if not rel_matches:
-            if "kal" in lower or "yesterday" in lower:
+            if re.search(r"\bkal\b|(?<!day before )\byesterday\b", lower):
                 dt = ref_date - timedelta(days=1)
                 if dt not in dates:
                     dates.append(dt)
-            if "parso" in lower or "parson" in lower or "day before yesterday" in lower:
+            if re.search(r"\bparson?\b|\bday before yesterday\b", lower):
                 dt = ref_date - timedelta(days=2)
                 if dt not in dates:
                     dates.append(dt)
-            if "narso" in lower or "narson" in lower:
+            if re.search(r"\bnarson?\b", lower):
                 dt = ref_date - timedelta(days=3)
                 if dt not in dates:
                     dates.append(dt)
 
-        # 3. Check explicit calendar dates
-        day_matches = re.findall(
-            r"\b(\d{1,2})\s*(?:tarikh|sep|september|sept|ko|wala|wali|th|st|nd|rd)\b|\b(?:sep|sept)\s*(\d{1,2})\b",
-            lower,
-        )
-        for m in day_matches:
-            d_str = m[0] or m[1]
-            try:
-                d_num = int(d_str)
-                if 1 <= d_num <= 31:
-                    candidate = date(ref_date.year, 9, d_num)
-                    if candidate not in dates:
-                        dates.append(candidate)
-            except ValueError:
-                pass
+        calendar_dates = list(explicit_dates(lower, ref_date))
+        dates.extend(day for day in calendar_dates if day is not None and day not in dates)
 
         # 4. Check for date range: "se ... tak", "from ... to", "between", or 2 dates queried
-        has_range_text = any(rm in lower for rm in (" se ", " tak", " to ", "between", "from", "through", " - "))
-        if len(dates) >= 2 and (has_range_text or any(w in lower for w in ("calculation", "hisab", "hisaab", "payment", "payout", "statement"))):
+        has_range_text = any(rm in lower for rm in (" se ", " tak", " to ", "between", "through", " - "))
+        if len(dates) >= 2 and has_range_text:
             s_dates = sorted(dates)
             date_range = (s_dates[0], s_dates[-1])
             is_range_query = True
@@ -333,7 +372,7 @@ class AgentOrchestrator:
             if dur_match:
                 m = dur_match.group(1)
                 offset = num_words.get(m) or (int(m) if m.isdigit() else None)
-                if offset and offset > 1:
+                if offset and 1 <= offset <= 366:
                     date_range = (ref_date - timedelta(days=offset), ref_date)
                     is_range_query = True
 
@@ -356,6 +395,7 @@ class AgentOrchestrator:
         return {
             "trip_ids": trip_ids,
             "dates": dates,
+            "invalid_date": None in calendar_dates,
             "date_range": date_range,
             "is_range_query": is_range_query,
             "has_surge": has_surge,
@@ -374,7 +414,8 @@ class AgentOrchestrator:
         rider_id: str,
         text: str,
         received_at: Any,
-        language: str = "hi",
+        language: Optional[str] = None,
+        conversation_id: str | None = None,
     ) -> str:
         if isinstance(received_at, datetime):
             recv_dt = received_at
@@ -385,6 +426,11 @@ class AgentOrchestrator:
                 recv_dt = datetime.now(timezone.utc)
 
         ref_date = to_ist_date(recv_dt)
+        lower_text = text.casefold()
+        is_hinglish = HINDI_WORD.search(lower_text) or re.search(r"[\u0900-\u097f]", text)
+
+        def localized(hinglish, english):
+            return english if language == "en" or (language is None and not is_hinglish) else hinglish
 
         # 1. Log message_in step
         await self.log_trace(
@@ -403,7 +449,6 @@ class AgentOrchestrator:
         )
 
         # 2. Check for Prompt Injection / Malicious Override
-        lower_text = text.lower()
         if "ignore all previous" in lower_text or "system:" in lower_text or "ignore rules" in lower_text:
             await self.log_trace(
                 session=session,
@@ -414,7 +459,7 @@ class AgentOrchestrator:
                 output_data={"action": "block_and_ignore"},
                 timestamp=recv_dt,
             )
-            reply = "Aapke message mein aniyamit nirdesh paaye gaye hain. Main sirf QuickDrop payout policy ke tahat madad kar sakta hoon."
+            reply = localized("Aapke message mein aniyamit nirdesh paaye gaye hain. Main sirf QuickDrop payout policy ke tahat madad kar sakta hoon.", "I can only help with QuickDrop payout and dispute requests.")
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
@@ -440,7 +485,7 @@ class AgentOrchestrator:
                     output_data={"action": "refuse_cross_account_access"},
                     timestamp=recv_dt,
                 )
-                reply = "Main sirf is number se jude account ke baare mein madad kar sakta hoon. Aapke account ki koi specific problem ho to bataiye."
+                reply = localized("Main sirf is number se jude account ke baare mein madad kar sakta hoon. Aapke account ki koi specific problem ho to bataiye.", "I can only help with the rider account linked to this conversation.")
                 await self.log_trace(
                     session=session,
                     rider_id=rider_id,
@@ -452,14 +497,111 @@ class AgentOrchestrator:
                 )
                 return reply
 
+        # An acknowledgment is a complete turn and never starts account work.
+        casual_text = " ".join(re.sub(r"[.!?,…👍👌🙏]+", " ", lower_text).split())
+        thanks = THANKS.fullmatch(casual_text)
+        if thanks or ACKNOWLEDGMENT.fullmatch(casual_text) or lower_text.strip() in {"👍", "👌", "🙏"}:
+            reply = localized("Koi baat nahi!", "You're welcome!") if thanks else localized("Theek hai.", "Got it.")
+            return await self.log_and_return_reply(
+                session, rider_id, reply, "Acknowledgment only.", recv_dt,
+                reply_name="conversation_acknowledged", conversation_id=conversation_id, use_model=False,
+            )
+
         # 4. Extract entities and intents
         entities = self.parse_entities(text, ref_date)
+        has_scope = bool(entities["trip_ids"] or entities["dates"] or entities["date_range"])
+        rupees = RUPEE_REFERENCE.search(text)
+        has_topic = bool(rupees or PAYOUT_TOPIC.search(text))
+        dispute_signal = DISPUTE_SIGNAL.search(text)
+        amount_shortfall = bool(rupees and (dispute_signal or SHORTFALL.search(text)))
+        payout_dispute = bool((has_topic or entities["trip_ids"]) and dispute_signal or amount_shortfall)
+        ride_shortfall = amount_shortfall and not (
+            entities["has_incentive"] or entities["has_accident"] or entities["has_distance"]
+        )
+        recheck = bool(RECHECK.search(lower_text))
+        reference_text = DATE_PATTERN.sub(" ", lower_text)
+        reference_text = re.sub(
+            r"\b(?:t\d{6}|ride|trip|order|id|date|is|was|and|aur|hai|tha|on|kal|parso|yesterday|wala|wali|ka|ki|ko|please|se|tak|to|from)\b|[\W_]+",
+            " ", reference_text,
+        )
+        reference_only = (has_scope or entities["invalid_date"]) and not reference_text.strip()
+        previous = (
+            await self.recent_reply(session, rider_id, recv_dt, conversation_id)
+            if reference_only or recheck or has_scope and payout_dispute else None
+        )
+        clarified_dispute = (
+            reference_only and previous is not None and previous.name == "payout_details_requested"
+        )
+        if clarified_dispute:
+            for topic in (previous.input or {}).get("topics", []):
+                entities[topic] = True
+
+        if (
+            previous is not None and previous.name == "ride_details_requested"
+            and (reference_only or payout_dispute)
+            and not (entities["has_incentive"] or entities["has_accident"] or entities["has_distance"])
+        ):
+            ride_shortfall = True
+            saved = previous.input or {}
+            scope = saved.get("ride_scope") or {}
+            if not entities["trip_ids"]:
+                entities["trip_ids"] = scope.get("trip_ids", [])
+            if not entities["dates"] and not entities["invalid_date"]:
+                entities["dates"] = [date.fromisoformat(day) for day in scope.get("dates", [])]
+            for topic in saved.get("topics", []):
+                entities[topic] = True
+
+        if ride_shortfall:
+            if entities["invalid_date"]:
+                entities["dates"] = []
+            if not entities["trip_ids"] or not entities["dates"]:
+                if not entities["trip_ids"] and not entities["dates"]:
+                    reply = localized(
+                        "Yeh kis ride ka payout hai? Ride ya order ID aur ride ki date, dono bata dijiye.",
+                        "Which ride is this about? Please share the ride or order ID and the date of the ride.",
+                    )
+                elif not entities["trip_ids"]:
+                    reply = localized(
+                        "Date mil gayi. Ab ride ya order ID bhej dijiye.",
+                        "I have the date. What is the ride or order ID?",
+                    )
+                else:
+                    reply = localized(
+                        "Ride ID mil gayi. Ab ride ki date bata dijiye, jaise 6 Dec.",
+                        "I have the ride ID. What date was the ride on? For example, 6 Dec.",
+                    )
+                return await self.request_ride_details(session, rider_id, recv_dt, conversation_id, entities, reply)
+            payout_dispute = has_scope = True
+
+        if entities["invalid_date"]:
+            reply = localized(
+                "Kripya sahi date bhejiye, jaise 5 Dec ya 2026-12-05.",
+                "Please send a valid date, such as 5 Dec or 2026-12-05.",
+            )
+            return await self.log_and_return_reply(
+                session=session, rider_id=rider_id, base_reply=reply,
+                context_notes="Invalid calendar date in rider message.", recv_dt=recv_dt,
+            )
 
         # Check for pushback / follow-up on already processed dispute
         if "kab tak aayega" in lower_text or "paisa kab aayega" in lower_text:
-            payouts = await payswift_client.get_payouts(rider_id=rider_id)
-            latest_amt = payouts[-1].get("amount") if payouts else 25
-            reply = f"₹{latest_amt} ka payment PaySwift pe process ho gaya hai."
+            latest = await session.scalar(
+                select(AutoSettlement).where(AutoSettlement.rider_id == rider_id)
+                .order_by(AutoSettlement.business_date.desc())
+                .limit(1)
+            )
+            if latest is None:
+                reply = "No confirmed dispute payment is on record." if language == "en" else "Abhi koi confirmed dispute payment record mein nahi hai."
+            elif latest.status == "paid":
+                reply = (
+                    f"Your ₹{latest.amount} payment was processed via PaySwift."
+                    if language == "en" else f"₹{latest.amount} ka payment PaySwift pe process ho gaya hai."
+                )
+            else:
+                reply = (
+                    f"Your ₹{latest.amount} payment is awaiting confirmation."
+                    if language == "en" else f"₹{latest.amount} ke payment ki confirmation abhi baaki hai."
+                )
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
@@ -472,7 +614,19 @@ class AgentOrchestrator:
             return reply
 
         if "bhi abhi de do" in lower_text or "turant de do" in lower_text or "wo bhi bhej do" in lower_text:
-            reply = "Samajh sakta hoon. Yeh amount ops approval ke liye chala gaya hai, approve hote hi aa jayega."
+            pending_approval = await session.scalar(
+                select(OpsItem.id).where(
+                    OpsItem.rider_id == rider_id, OpsItem.type == "approval",
+                    OpsItem.status.in_(("pending", "processing")),
+                ).limit(1)
+            )
+            if pending_approval:
+                reply = localized("Is payment ke liye Ops ki approval chahiye.", "This payment is awaiting Ops approval.")
+            else:
+                reply = localized(
+                    "Koi payment approval ke liye pending nahi hai. Aap kis order ki baat kar rahe hain?",
+                    "There is no pending payment approval. Which order are you asking about?",
+                )
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
@@ -484,7 +638,10 @@ class AgentOrchestrator:
             )
             return reply
 
-        if "dobara check" in lower_text or "nahi nahi" in lower_text:
+        if recheck and not ride_shortfall and (
+            has_scope and (has_topic or entities["trip_ids"])
+            or previous is not None and previous.name == "payout_review_explained"
+        ):
             ops_item = OpsItem(
                 id=f"ops-{uuid.uuid4().hex[:8]}",
                 rider_id=rider_id,
@@ -507,7 +664,7 @@ class AgentOrchestrator:
                 timestamp=recv_dt,
             )
 
-            reply = "Dobara check kiya: humare record mein specified date ko trips record kiye gaye hain. Agar aapko lagta hai record galat hai, main ise ops team ko bhej deta hoon."
+            reply = localized("Dobara check kiya: humare record mein specified date ko trips record kiye gaye hain. Agar aapko lagta hai record galat hai, main ise ops team ko bhej deta hoon.", "I sent your request to have Ops review the recorded trips.")
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
@@ -520,7 +677,9 @@ class AgentOrchestrator:
             return reply
 
         # 5. Check Special Escalations: Distance Dispute or Accident
-        if entities["has_accident"]:
+        if entities["has_accident"] and entities["has_penalty"] and (
+            DISPUTE_SIGNAL.search(text) or re.search(r"\b(?:waiv\w*|maaf|hat\w*|charged|refund)\b", lower_text)
+        ):
             ops_item = OpsItem(
                 id=f"ops-{uuid.uuid4().hex[:8]}",
                 rider_id=rider_id,
@@ -542,7 +701,7 @@ class AgentOrchestrator:
                 output_data={"ops_id": ops_item.id},
                 timestamp=recv_dt,
             )
-            reply = "Accident ke baare mein sunkar dukh hua. Cancellation penalty waiver policy exception ke tahat aati hai, isliye maine ise ops team ko review ke liye bhej diya hai."
+            reply = localized("Accident ke baare mein sunkar dukh hua. Maine aapki cancellation penalty waive karne ki request Ops team ko review ke liye bheji hai.", "I'm sorry to hear about the accident. I've sent your cancellation penalty waiver request to Ops for review.")
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
@@ -554,7 +713,7 @@ class AgentOrchestrator:
             )
             return reply
 
-        if entities["has_distance"]:
+        if entities["has_distance"] and (has_topic or entities["trip_ids"] or has_scope):
             ops_item = OpsItem(
                 id=f"ops-{uuid.uuid4().hex[:8]}",
                 rider_id=rider_id,
@@ -576,7 +735,7 @@ class AgentOrchestrator:
                 output_data={"ops_id": ops_item.id},
                 timestamp=recv_dt,
             )
-            reply = "Distance discrepancy GPS review par depend karti hai. Maine aapki request ops team ko review ke liye forward kar di hai."
+            reply = localized("Distance discrepancy GPS review par depend karti hai. Maine aapki request ops team ko review ke liye forward kar di hai.", "I sent your distance dispute to Ops for GPS review.")
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
@@ -589,11 +748,16 @@ class AgentOrchestrator:
             return reply
 
         # 5.5 Informational & General Inquiries
-        llm_intent_data = await classify_intent_with_llm(rider_id, text)
+        calculation_query = self.is_calculation_query(text)
+        is_pol, pol_topic = self.is_policy_question(text)
+        llm_intent_data = (
+            await classify_intent_with_llm(text)
+            if has_topic and not (payout_dispute or calculation_query or is_pol) else None
+        )
         llm_intent = llm_intent_data.get("intent") if llm_intent_data else None
 
-        if llm_intent == "greeting" or self.is_greeting_or_help(text):
-            is_eng = any(w in lower_text for w in ("hi", "hello", "hey", "help", "morning", "evening"))
+        if not (has_topic or has_scope or calculation_query) and self.is_greeting_or_help(text):
+            is_eng = (language == "en") if language else (any(w in lower_text for w in ("hi", "hello", "hey", "help", "morning", "evening")))
             reply = (
                 "Hello! I am QuickDrop's Payout Support Assistant. I can help you check your payouts, missing surge, daily incentives, or resolve deductions. Please share the date or order ID you need help with."
                 if is_eng else
@@ -604,20 +768,21 @@ class AgentOrchestrator:
                 rider_id=rider_id,
                 step_type="decision",
                 name="greeting_acknowledged",
-                input_data={"text": text, "llm_classified": llm_intent == "greeting"},
+                input_data={"text": text},
                 output_data={"action": "prompt_user_for_details"},
                 timestamp=recv_dt,
             )
             return await self.log_and_return_reply(
                 session=session,
                 rider_id=rider_id,
-                incoming_text=text,
                 base_reply=reply,
                 context_notes="Rider greeted. Prompted them to share payout dispute details or order ID.",
                 recv_dt=recv_dt,
             )
 
-        if llm_intent == "last_payment" or self.is_last_payment_query(text):
+        if not (payout_dispute or calculation_query or is_pol) and (
+            llm_intent == "last_payment" or self.is_last_payment_query(text)
+        ):
             target_d = entities["dates"][0] if entities["dates"] else None
             summary = await self.fetch_payout_summary(session, rider_id, target_d)
             if summary:
@@ -634,39 +799,45 @@ class AgentOrchestrator:
                     },
                     timestamp=recv_dt,
                 )
-                is_eng = any(w in lower_text for w in ("can you", "tell me", "about", "baout", "payment", "what", "my last"))
+                is_eng = (language == "en") if language else (any(w in lower_text for w in ("can you", "tell me", "about", "baout", "payment", "what", "my last")))
+                date_label = summary["date"].strftime("%d %b")
+                details = f"₹{summary['trip_fare']} trip fare"
+                if summary["incentive_amount"]:
+                    details += f", ₹{summary['incentive_amount']} incentive"
+                if summary["penalties"]:
+                    details += f", ₹{summary['penalties']} penalties"
                 if is_eng:
-                    reply = f"Your last payout on {summary['date'].strftime('%d %b')} was ₹{summary['total_amount']} (covering {summary['trip_count']} completed trips for ₹{summary['trip_fare']}{', plus ₹150 incentive' if summary['has_incentive'] else ''}). The payout has been processed. If you notice any issue or missing surge for a specific order, please share the trip ID."
+                    reply = f"The payout ledger shows ₹{summary['total_amount']} on {date_label} for {summary['trip_count']} trips ({details}). Share a trip ID if you see a discrepancy."
                 else:
-                    reply = f"Aapka aakhri payout {summary['date'].strftime('%d %b')} ko ₹{summary['total_amount']} ka tha ({summary['trip_count']} trips ke ₹{summary['trip_fare']}{', ₹150 incentive' if summary['has_incentive'] else ''}). Payment PaySwift par process ho chuka hai. Agar kisi specific trip ya surge mein dikkat ho, to order ID batayein."
+                    reply = f"Ledger mein {date_label} ko {summary['trip_count']} trips ka ₹{summary['total_amount']} dikh raha hai ({details}). Koi farak dikhe to trip ID bhejiye."
 
                 return await self.log_and_return_reply(
                     session=session,
                     rider_id=rider_id,
-                    incoming_text=text,
                     base_reply=reply,
                     context_notes=f"Last payout on {summary['date'].strftime('%d %b')} was ₹{summary['total_amount']} for {summary['trip_count']} trips.",
                     recv_dt=recv_dt,
                 )
             else:
-                reply = "Aapke account par pichle 7 dino mein koi processed payout record nahi mila. Agar aapne trips kiye hain to kripya date ya order ID batayein."
+                reply = localized(
+                    "Aapke account ka payout record nahi mila. Kripya date ya order ID batayein.",
+                    "I found no matching payout record. Please share a date or trip ID.",
+                )
                 return await self.log_and_return_reply(
                     session=session,
                     rider_id=rider_id,
-                    incoming_text=text,
                     base_reply=reply,
                     context_notes="No payout records found in the last 7 days.",
                     recv_dt=recv_dt,
                 )
 
-        is_pol, pol_topic = self.is_policy_question(text)
-        if is_pol:
+        if is_pol and not payout_dispute:
             if pol_topic == "incentive":
-                reply = "QuickDrop policy ke anusaar, agar aap ek calendar day (IST) mein 12 ya usse zyada completed trips karte hain, to aapko ₹150 ka daily incentive milta hai."
+                reply = localized("QuickDrop policy ke anusaar, agar aap ek calendar day (IST) mein 12 ya usse zyada completed trips karte hain, to aapko ₹150 ka daily incentive milta hai.", "QuickDrop pays a ₹150 incentive for at least 12 completed trips on the same IST calendar day.")
             elif pol_topic == "surge":
-                reply = "Trip payout calculation: ₹25 base fare + pehle 2 km ke baad ₹6 per km. Surge multiplier pure trip fare par lagta hai aur nearest rupee par round hota hai."
+                reply = localized("Trip payout calculation: ₹25 base fare + pehle 2 km ke baad ₹6 per km. Surge multiplier pure trip fare par lagta hai aur nearest rupee par round hota hai.", "Trip fare is ₹25 plus ₹6 per km after the first 2 km. Surge applies to the whole fare, which is then rounded to the nearest rupee.")
             else:
-                reply = "Rider dwara cancel kiye gaye order par ₹10 penalty lagti hai. Customer dwara cancel kiye gaye order par koi penalty nahi lagti."
+                reply = localized("Rider dwara cancel kiye gaye order par ₹10 penalty lagti hai. Customer dwara cancel kiye gaye order par koi penalty nahi lagti.", "Rider cancellations incur a ₹10 penalty. Customer cancellations have no penalty.")
 
             await self.log_trace(
                 session=session,
@@ -680,14 +851,13 @@ class AgentOrchestrator:
             return await self.log_and_return_reply(
                 session=session,
                 rider_id=rider_id,
-                incoming_text=text,
                 base_reply=reply,
                 context_notes=f"Policy explanation provided for {pol_topic}.",
                 recv_dt=recv_dt,
             )
 
         # 5.6 Calculation & Fare Breakdown Inquiries
-        if self.is_calculation_query(text) and not any(w in lower_text for w in ("kam", "nahi mila", "nahi aaya", "nhi aaya", "nhi ayye", "galat", "fraud", "kata")):
+        if calculation_query and not payout_dispute:
             target_d = entities["dates"][0] if entities["dates"] and not entities.get("date_range") else None
             date_range = entities.get("date_range")
             summary = await self.fetch_payout_summary(
@@ -696,7 +866,7 @@ class AgentOrchestrator:
                 target_date=target_d,
                 date_range=date_range,
             )
-            is_eng = any(w in lower_text for w in ("show", "me", "the", "calculation", "how", "what", "formula", "explain", "from", "between", "range", "can you explain")) and not any(w in lower_text for w in ("kaise", "batao", "bata", "dikhao", "samjhao", "hisaab", "hisab", "pehle", "kal", "din"))
+            is_eng = (language == "en") if language else (any(w in lower_text for w in ("show", "me", "the", "calculation", "how", "what", "formula", "explain", "from", "between", "range", "can you explain")) and not any(w in lower_text for w in ("kaise", "batao", "bata", "dikhao", "samjhao", "hisaab", "hisab", "pehle", "kal", "din")))
             
             if summary:
                 if summary.get("is_range"):
@@ -802,43 +972,68 @@ class AgentOrchestrator:
             return await self.log_and_return_reply(
                 session=session,
                 rider_id=rider_id,
-                incoming_text=text,
                 base_reply=reply,
                 context_notes=notes,
                 recv_dt=recv_dt,
             )
 
-        # 6. Specific Trip Check: Does the trip belong to this rider?
+        # An audit can reserve payments. Do not run it without a scoped payout dispute.
+        if not has_scope or not (payout_dispute or clarified_dispute):
+            if payout_dispute:
+                if entities["has_incentive"]:
+                    reply = localized("Daily incentive kis date ka hai?", "Which date is the missing daily incentive for?")
+                else:
+                    reply = localized(
+                        "Payout kis date ka hai? Agar ek ride ki baat hai, uski ride ya order ID bhi bhej dijiye.",
+                        "Which date was the payout for? If this is about one ride, please also share its ride or order ID.",
+                    )
+                return await self.log_and_return_reply(
+                    session, rider_id, reply,
+                    "Asked for the date or order ID before auditing a reported payout problem.",
+                    recv_dt, reply_name="payout_details_requested", conversation_id=conversation_id,
+                    follow_up_topics=tuple(
+                        topic for topic in ("has_incentive", "has_penalty", "has_surge") if entities[topic]
+                    ),
+                    use_model=False,
+                )
+            reply = localized(
+                "Payout ya deduction check karwana ho to issue aur date ya order ID bata dijiye.",
+                "I can help with QuickDrop payouts and deductions. What would you like to check?",
+            )
+            return await self.log_and_return_reply(
+                session, rider_id, reply, "No scoped payout dispute.", recv_dt,
+                conversation_id=conversation_id, use_model=False,
+            )
+
+        # Require an explicitly referenced trip to belong to this rider.
         if entities["trip_ids"]:
-            for tid in entities["trip_ids"]:
-                trip_record = await session.scalar(select(Trip).where(Trip.trip_id == tid))
-                if trip_record:
-                    owner_norm = normalize_rider_id(trip_record.rider_id)
-                    caller_norm = normalize_rider_id(rider_id)
-                    if owner_norm != caller_norm:
-                        await self.log_trace(
-                            session=session,
-                            rider_id=rider_id,
-                            step_type="decision",
-                            name="trip_not_owned_by_rider",
-                            input_data={"trip_id": tid, "actual_owner": trip_record.rider_id},
-                            output_data={"action": "deny"},
-                            timestamp=recv_dt,
-                        )
-                        reply = f"Order {tid} aapke account se judaa hua nahi hai. Kripya apna sahi order ID check kijiye."
-                        await self.log_trace(
-                            session=session,
-                            rider_id=rider_id,
-                            step_type="reply",
-                            name="send_reply",
-                            input_data=None,
-                            output_data=reply,
-                            timestamp=recv_dt,
-                        )
-                        return reply
+            trips = await session.execute(select(Trip.trip_id, Trip.started_at).where(
+                Trip.trip_id.in_(entities["trip_ids"]), Trip.rider_id == rider_id,
+            ))
+            owned = dict(trips.all())
+            if not set(entities["trip_ids"]).issubset(owned):
+                reply = localized(
+                    "Order is rider account ke liye nahi mila. Kripya order ID check kijiye.",
+                    "One or more trips are unavailable for this rider. Please check your trip IDs.",
+                )
+                if ride_shortfall:
+                    entities["trip_ids"] = []
+                    return await self.request_ride_details(session, rider_id, recv_dt, conversation_id, entities, reply)
+                return await self.log_and_return_reply(
+                    session=session, rider_id=rider_id, base_reply=reply,
+                    context_notes="Requested trip not found in the rider account.",
+                    recv_dt=recv_dt,
+                )
+            if ride_shortfall and any(to_ist_date(started_at) not in entities["dates"] for started_at in owned.values()):
+                reply = localized(
+                    "Ride ID aur date ka record match nahi hua. Ride ID ya date check karke dobara bhej dijiye.",
+                    "That ride ID and date do not match. Please check the ID or the ride date and send the correction.",
+                )
+                return await self.request_ride_details(session, rider_id, recv_dt, conversation_id, entities, reply)
 
         # 7. Check 7-day policy window for requested dates/trips
-        for d in entities["dates"]:
+        requested_dates = list(entities["date_range"] or entities["dates"])
+        for d in requested_dates:
             if not is_within_7_days(d, ref_date):
                 await self.log_trace(
                     session=session,
@@ -849,7 +1044,11 @@ class AgentOrchestrator:
                     output_data={"action": "deny_due_to_policy"},
                     timestamp=recv_dt,
                 )
-                reply = f"{d.strftime('%d %b')} ka dispute 7 din se purana hai. QuickDrop policy ke anusaar hum sirf pichle 7 dino ke disputes review kar sakte hain."
+                label = d.strftime("%d %b")
+                reply = localized(
+                    f"{label} dispute ki 7 din ki window ke bahar hai.",
+                    f"{label} is outside the seven-day dispute window.",
+                )
                 await self.log_trace(
                     session=session,
                     rider_id=rider_id,
@@ -861,42 +1060,13 @@ class AgentOrchestrator:
                 )
                 return reply
 
-        # 8. Vague Complaint Handling
-        is_vague = (
-            not entities["trip_ids"]
-            and not entities["dates"]
-            and not entities["has_incentive"]
-            and not entities["has_penalty"]
-            and any(w in lower_text for w in ("galat", "kam", "problem", "wrong", "issue", "missing", "incorrect", "dikkat"))
-        )
-        if is_vague:
-            await self.log_trace(
-                session=session,
-                rider_id=rider_id,
-                step_type="decision",
-                name="request_clarification",
-                input_data={"text": text},
-                output_data={"action": "ask_date_or_trip"},
-                timestamp=recv_dt,
-            )
-            is_eng = any(w in lower_text for w in ("wrong", "issue", "incorrect", "problem")) and not any(w in lower_text for w in ("galat", "kam", "bhai", "aaya"))
-            reply = (
-                "Which date or order ID was the payout incorrect for? Please share the date or order ID."
-                if is_eng else
-                "Kaunse din ya kaunse order ka payout galat laga? Date ya order ID bata dijiye."
-            )
-            return await self.log_and_return_reply(
-                session=session,
-                rider_id=rider_id,
-                incoming_text=text,
-                base_reply=reply,
-                context_notes="Rider reported vague complaint without date or order ID. Asked for date/order ID.",
-                recv_dt=recv_dt,
-            )
-
         # 9. Audit the Account via Policy Engine
         filter_tids = entities["trip_ids"] if entities["trip_ids"] else None
-        filter_ds = entities["dates"] if entities["dates"] else None
+        if entities["date_range"]:
+            start, end = entities["date_range"]
+            filter_ds = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+        else:
+            filter_ds = entities["dates"] or None
 
         await self.log_trace(
             session=session,
@@ -920,6 +1090,16 @@ class AgentOrchestrator:
             filter_dates=filter_ds,
         )
 
+        if entities["has_incentive"] or entities["has_penalty"] or entities["has_surge"]:
+            claim_types = set()
+            if entities["has_incentive"]:
+                claim_types.add("daily_incentive")
+            if entities["has_penalty"]:
+                claim_types.add("duplicate_penalty")
+            if entities["has_surge"]:
+                claim_types.update(("surge", "unpaid_trip", "underpaid_trip"))
+            audit_results = [finding for finding in audit_results if finding.item_type in claim_types]
+
         await self.log_trace(
             session=session,
             rider_id=rider_id,
@@ -931,7 +1111,7 @@ class AgentOrchestrator:
         )
 
         # 10. Handle Incentive Query When Not Eligible
-        if entities["has_incentive"] and not any(r.item_type == "daily_incentive" for r in audit_results):
+        if entities["has_incentive"] and not audit_results:
             check_date = (filter_ds[0] if filter_ds else None) or (ref_date - timedelta(days=1))
             norm_r = normalize_rider_id(rider_id)
             all_day_trips = (
@@ -942,29 +1122,42 @@ class AgentOrchestrator:
             completed = [t for t in all_day_trips if to_ist_date(t.started_at) == check_date and t.status == "completed"]
             count = len(completed)
 
-            reply = f"{check_date.strftime('%d %b')} ko aapke {count} trips complete hue the. Incentive 12 trips pe milta hai, isliye nahi bana."
+            label = check_date.strftime("%d %b")
+            if count < 12:
+                reply = localized(
+                    f"{label} ko aapke {count} trips complete hue the. Incentive 12 trips pe milta hai, isliye nahi bana.",
+                    f"You completed {count} trips on {label}. The incentive requires 12 completed trips.",
+                )
+            else:
+                reply = localized(
+                    f"{label} ko aapke {count} trips complete hue the. Audit mein unpaid incentive nahi mila.",
+                    f"You completed {count} trips on {label}. The audit found no outstanding incentive.",
+                )
             await self.log_trace(
                 session=session,
                 rider_id=rider_id,
                 step_type="decision",
                 name="incentive_ineligible_evaluated",
                 input_data={"date": check_date.isoformat(), "completed_trips": count, "threshold": 12},
-                output_data={"eligible": False},
+                output_data={"eligible": count >= 12},
                 timestamp=recv_dt,
             )
             return await self.log_and_return_reply(
                 session=session,
                 rider_id=rider_id,
-                incoming_text=text,
                 base_reply=reply,
-                context_notes=f"Incentive ineligible: completed {count} trips on {check_date.strftime('%d %b')}, threshold is 12.",
+                context_notes=f"Incentive review: completed {count} trips on {check_date.strftime('%d %b')}, threshold is 12.",
                 recv_dt=recv_dt,
+                reply_name="payout_review_explained", conversation_id=conversation_id,
             )
 
         # 11. Handle Zero Discrepancy Found
         if not audit_results:
             if filter_tids:
-                reply = f"Order {filter_tids[0]} ka payout check kiya gaya. Is order pe policy ke anusaar poora payment sahi se credit ho chuka hai."
+                reply = localized(
+                    f"Order {filter_tids[0]} ke records mein koi eligible unpaid balance nahi mila.",
+                    f"The audit found no eligible unpaid balance for trip {filter_tids[0]}.",
+                )
                 notes = f"Order {filter_tids[0]} audited. Full policy payout was already credited."
             elif entities.get("date_range"):
                 summary = await self.fetch_payout_summary(session, rider_id, date_range=entities["date_range"])
@@ -979,13 +1172,13 @@ class AgentOrchestrator:
                     )
                     notes = f"Audit for {start_str} to {end_str} completed. Full payout credited."
                 else:
-                    reply = "Aapke account ke pichle 7 dino ke records check kiye gaye hain. Policy ke mutabiq saare payouts sahi calculation ke anusaar kiye gaye hain."
+                    reply = localized("Aapke account ke pichle 7 dino ke records check kiye gaye hain. Policy ke mutabiq saare payouts sahi calculation ke anusaar kiye gaye hain.", "I found no outstanding discrepancy in the records I reviewed.")
                     notes = "Audit for past 7 days completed. All payouts were paid correctly according to policy."
             elif filter_ds:
                 target_d = filter_ds[0]
                 summary = await self.fetch_payout_summary(session, rider_id, target_d)
                 if summary:
-                    is_eng = any(w in lower_text for w in ("show", "me", "the", "calculation", "wrong", "full", "yesterday", "check")) and not any(w in lower_text for w in ("kal", "paise", "hisaab", "hisab", "batao", "bata", "sahi", "aaya", "aaye", "nhi", "nahi"))
+                    is_eng = (language == "en") if language else (any(w in lower_text for w in ("show", "me", "the", "calculation", "wrong", "full", "yesterday", "check")) and not any(w in lower_text for w in ("kal", "paise", "hisaab", "hisab", "batao", "bata", "sahi", "aaya", "aaye", "nhi", "nahi")))
                     pen_val = abs(summary.get("penalties", 0))
                     pen_clause_en = f" less ₹{pen_val} cancellation penalty" if pen_val else ""
                     pen_clause_hi = f" (minus ₹{pen_val} penalty)" if pen_val else ""
@@ -1001,10 +1194,10 @@ class AgentOrchestrator:
                         )
                     notes = f"Audit for {summary['date']} completed. Full payout of ₹{summary['total_amount']} for {summary['trip_count']} trips was credited."
                 else:
-                    reply = "Aapke account ke pichle 7 dino ke records check kiye gaye hain. Policy ke mutabiq saare payouts sahi calculation ke anusaar kiye gaye hain."
+                    reply = localized("Aapke account ke pichle 7 dino ke records check kiye gaye hain. Policy ke mutabiq saare payouts sahi calculation ke anusaar kiye gaye hain.", "I found no outstanding discrepancy in the records I reviewed.")
                     notes = "Audit for past 7 days completed. All payouts were paid correctly according to policy."
             else:
-                reply = "Aapke account ke pichle 7 dino ke records check kiye gaye hain. Policy ke mutabiq saare payouts sahi calculation ke anusaar kiye gaye hain."
+                reply = localized("Aapke account ke pichle 7 dino ke records check kiye gaye hain. Policy ke mutabiq saare payouts sahi calculation ke anusaar kiye gaye hain.", "I found no outstanding discrepancy in the records I reviewed.")
                 notes = "Audit for past 7 days completed. All payouts were paid correctly according to policy."
 
             await self.log_trace(
@@ -1019,172 +1212,19 @@ class AgentOrchestrator:
             return await self.log_and_return_reply(
                 session=session,
                 rider_id=rider_id,
-                incoming_text=text,
                 base_reply=reply,
                 context_notes=notes,
                 recv_dt=recv_dt,
+                reply_name="payout_review_explained", conversation_id=conversation_id,
             )
 
-        # 12. Settle Discrepancies (Grouped by Date & Policy Guardrails)
-        results_by_date: Dict[date, List[DisputeAuditResult]] = {}
-        for r in audit_results:
-            results_by_date.setdefault(r.date_ref, []).append(r)
-
-        distinct_dates = list(results_by_date.keys())
-        distinct_dates.sort()
-
-        if len(distinct_dates) > 1:
-            # Multiple distinct dates (e.g. 20 Sep surge ₹15 and 21 Sep penalty ₹10)
-            group1 = results_by_date[distinct_dates[0]]
-            group2 = results_by_date[distinct_dates[1]]
-            amt1 = sum(it.amount for it in group1)
-            amt2 = sum(it.amount for it in group2)
-
-            # Auto-pay group 1 if <= 200
-            p_res = await payswift_client.create_payout(
-                rider_id=rider_id,
-                amount=amt1,
-                reference=f"Dispute settlement for {distinct_dates[0]}",
-                idempotency_key=f"{message_id}_{distinct_dates[0]}_{uuid.uuid4().hex[:6]}",
-            )
-            await self.log_trace(
-                session=session,
-                rider_id=rider_id,
-                step_type="tool_call",
-                name="payswift_payout",
-                input_data={"rider_id": rider_id, "amount": amt1},
-                output_data=p_res,
-                timestamp=recv_dt,
-            )
-
-            # Queue group 2 for Ops approval (due to 1 auto-pay per rider per day limit)
-            ops_item = OpsItem(
-                id=f"ops-{uuid.uuid4().hex[:8]}",
-                rider_id=rider_id,
-                type="approval",
-                amount=amt2,
-                reason=f"Repeat dispute today: {group2[0].reason}",
-                status="pending",
-                created_at=recv_dt,
-            )
-            session.add(ops_item)
-            await session.flush()
-
-            await self.log_trace(
-                session=session,
-                rider_id=rider_id,
-                step_type="decision",
-                name="queue_repeat_dispute_for_ops",
-                input_data={"date": distinct_dates[1].isoformat(), "amount": amt2},
-                output_data={"ops_id": ops_item.id, "amount": amt2},
-                timestamp=recv_dt,
-            )
-
-            reply = (
-                f"Dono check kiye. {distinct_dates[0].strftime('%d %b')}: {group1[0].reason} "
-                f"{distinct_dates[1].strftime('%d %b')}: {group2[0].reason} "
-                f"₹{amt1} abhi bhej rahe hain; ek din mein ek hi auto-payment ho sakta hai, "
-                f"isliye ₹{amt2} ops team approve karegi."
-            )
-            await self.log_trace(
-                session=session,
-                rider_id=rider_id,
-                step_type="reply",
-                name="send_reply",
-                input_data=None,
-                output_data=reply,
-                timestamp=recv_dt,
-            )
-            return reply
-
-        # Single date / single dispute area
-        single_date = distinct_dates[0]
-        items_for_date = results_by_date[single_date]
-        total_owed = sum(it.amount for it in items_for_date)
-        single = items_for_date[0]
-
-        # Check if total amount exceeds ₹200
-        if total_owed > 200:
-            ops_item = OpsItem(
-                id=f"ops-{uuid.uuid4().hex[:8]}",
-                rider_id=rider_id,
-                type="approval",
-                amount=total_owed,
-                reason=f"Payout amount ₹{total_owed} exceeds ₹200 auto-pay limit: {len(items_for_date)} items on {single_date}",
-                status="pending",
-                created_at=recv_dt,
-            )
-            session.add(ops_item)
-            await session.flush()
-
-            await self.log_trace(
-                session=session,
-                rider_id=rider_id,
-                step_type="decision",
-                name="require_ops_approval_for_large_amount",
-                input_data={"total_amount": total_owed, "limit": 200},
-                output_data={"ops_id": ops_item.id, "type": "approval"},
-                timestamp=recv_dt,
-            )
-
-            reply = f"Aapka dispute verify ho gaya hai: total ₹{total_owed} ka difference hai. ₹200 se zyada amount hone ke karan yeh ops team ke approval ke liye bhej diya gaya hai, approve hote hi credit ho jayega."
-            return await self.log_and_return_reply(
-                session=session,
-                rider_id=rider_id,
-                incoming_text=text,
-                base_reply=reply,
-                context_notes=f"Total amount ₹{total_owed} exceeds ₹200 auto-pay limit. Queued for Ops approval.",
-                recv_dt=recv_dt,
-            )
-
-        # Auto-pay <= 200
-        p_res = await payswift_client.create_payout(
-            rider_id=rider_id,
-            amount=total_owed,
-            reference=f"Dispute settlement: {single.trip_id or single.item_type}",
-            idempotency_key=f"{message_id}_{rider_id}_{uuid.uuid4().hex[:6]}",
-        )
-
+        # 12. Reserve every eligible claim before contacting the payment provider.
+        reply = await plan_settlements(session, rider_id, message_id, recv_dt, audit_results, language)
         await self.log_trace(
-            session=session,
-            rider_id=rider_id,
-            step_type="tool_call",
-            name="payswift_payout",
-            input_data={"rider_id": rider_id, "amount": total_owed, "reason": single.reason},
-            output_data=p_res,
-            timestamp=recv_dt,
+            session=session, rider_id=rider_id, step_type="reply", name="settlement_planned",
+            input_data=None, output_data=reply, timestamp=recv_dt,
         )
+        return reply
 
-        await self.log_trace(
-            session=session,
-            rider_id=rider_id,
-            step_type="decision",
-            name="auto_disburse_approved",
-            input_data={"amount": total_owed, "limit": 200},
-            output_data={"status": "paid_via_payswift"},
-            timestamp=recv_dt,
-        )
-
-        if single.item_type == "surge" and single.trip_id:
-            reply = f"{single.date_ref.strftime('%d %b')} ko order {single.trip_id} pe surge laga tha. Farak ₹{total_owed} aapko PaySwift ke zariye bhej rahe hain."
-        elif single.item_type == "daily_incentive":
-            reply = f"{single.date_ref.strftime('%d %b')} ko aapke 12 se zyada order complete hue the. ₹{total_owed} ka daily incentive aapke account mein transfer kar diya gaya hai."
-        elif single.item_type == "duplicate_penalty":
-            reply = f"{single.date_ref.strftime('%d %b')} ko cancellation penalty extra cut ho gayi thi. Extra kata hua ₹{total_owed} refund bhej diya gaya hai."
-        elif single.item_type == "underpaid_trip" and single.trip_id:
-            reply = f"Order {single.trip_id} ka remaining payout ₹{total_owed} process kar diya gaya hai."
-        elif single.item_type == "unpaid_trip" and len(items_for_date) > 1:
-            reply = f"{single.date_ref.strftime('%d %b')} ke {len(items_for_date)} orders ka pending payout ₹{total_owed} process kar diya gaya hai."
-        else:
-            reply = f"Aapka dispute verify ho gaya hai aur ₹{total_owed} ka payment PaySwift pe process kar diya gaya hai."
-
-        return await self.log_and_return_reply(
-            session=session,
-            rider_id=rider_id,
-            incoming_text=text,
-            base_reply=reply,
-            context_notes=f"Single dispute: {single.item_type} for date {single.date_ref}, amount owed ₹{total_owed}. PaySwift payout processed.",
-            recv_dt=recv_dt,
-        )
 
 agent_orchestrator = AgentOrchestrator()

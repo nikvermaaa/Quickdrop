@@ -113,8 +113,6 @@ class TelegramClient:
             if resp.status_code == 200:
                 return resp.json().get("result", [])
             else:
-                logger.error(f"getUpdates returned {resp.status_code}: {resp.text}")
-                return []
-        except Exception as e:
-            logger.error(f"Error fetching updates from Telegram: {e}")
-            return []
+                raise RuntimeError(f"Telegram getUpdates returned {resp.status_code}")
+        except Exception:
+            raise RuntimeError("Telegram getUpdates failed") from None

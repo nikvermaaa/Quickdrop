@@ -9,5 +9,3 @@ aiosqlite>=0.20.0
 python-dateutil>=2.9.0
 jinja2>=3.1.4
 pytest>=8.3.0
-google-genai>=0.1.0
-groq>=0.11.0

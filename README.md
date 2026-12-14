@@ -8,7 +8,7 @@
 [![Evals](https://img.shields.io/badge/Evals%20Pass%20Rate-100%25%20(24%2F24)-success.svg)](evals/run.py)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-An automated, audit-compliant conversational AI agent and operations console built for **QuickDrop's ~5,000 delivery riders**. The system autonomously resolves rider payout grievances over Telegram and WhatsApp, audits historical trips against company policy, disburses valid payouts (up to ₹200/day) through PaySwift, routes policy exceptions to human operators, and provides a real-time web dashboard.
+An automated, audit-compliant conversational AI agent and operations console built for **QuickDrop's ~5,000 delivery riders**. The system audits rider payout disputes, settles eligible adjustments through PaySwift, and routes exceptions to an operations console. Riders can use Telegram or a trusted messaging gateway.
 
 ---
 ## Operations Console
@@ -26,10 +26,10 @@ The Operations Console provides real-time visibility into the agent's decisions 
 
 ## Telegram Bot Support Experience
 
-QuickDrop riders can interact directly with the dispute agent through Telegram (`QuickDropSupportBot`), featuring interactive bilingual onboarding, phone verification, multi-day date range calculations, and automated ops escalation:
+QuickDrop riders can interact directly with the dispute agent through Telegram (`QuickDropSupportBot`), with bilingual onboarding, account linking, multi-day payout breakdowns, and Ops escalation.
 
-### 1. Bilingual Onboarding & Phone Verification
-Riders start by choosing their preferred language (`English` or `हिंदी / Hinglish`) and verifying their identity via their 10-digit registered phone number (e.g. `9800000001` for Ravi Kumar `R001`):
+### 1. Bilingual onboarding and account linking
+Riders choose English or Hindi / Hinglish, then link their signed-in QuickDrop account with a one-time code. The screenshot shows the historical demo, where a fixture phone number selects a sample rider.
 
 ![Telegram Bot Onboarding & Phone Verification](docs/telegram_onboarding.png)
 
@@ -45,28 +45,14 @@ When a rider asks to audit a previous day's earnings (*"mere kal ke paise pure n
 
 ---
 
-## Table of Contents
+## Contents
 
-- [Overview & Business Context](#overview--business-context)
-- [Operations Console](#operations-console)
-- [Telegram Bot Support Experience](#telegram-bot-support-experience)
-- [System Architecture](#system-architecture)
-- [Agent Design: Code vs. Model Decision Boundaries](#agent-design-code-vs-model-decision-boundaries)
-- [Key Features](#key-features)
-- [How to Run (Quickstart)](#how-to-run-quickstart)
-  - [1. Start Container Stack](#1-start-container-stack)
-  - [2. Run Automated Evaluation Suite](#2-run-automated-evaluation-suite)
-  - [3. Interactive Testing (Browser & CLI)](#3-interactive-testing-browser--cli)
-  - [4. Optional: Connect Live LLM (Gemini / Groq)](#4-optional-connect-live-llm-gemini--groq)
-- [Evaluation Results & Benchmark](#evaluation-results--benchmark)
-- [CI/CD Pipeline (GitHub Actions)](#cicd-pipeline-github-actions)
-- [API Reference](#api-reference)
-- [Policy & Financial Rules Engine](#policy--financial-rules-engine)
-- [Edge Cases & Data Anomalies Handled](#edge-cases--data-anomalies-handled)
-- [Assumptions Made](#assumptions-made)
-
-
----
+- [System architecture](#system-architecture)
+- [Run the demo or configure live mode](#how-to-run)
+- [Operational alerts](#operational-alerts)
+- [Evaluation and CI](#evaluation-and-ci)
+- [API reference](#api-reference)
+- [Payout policy](#policy--financial-rules-engine)
 
 ## Overview & Business Context
 
@@ -76,7 +62,7 @@ Previously, operations executives manually cross-referenced CSV logs and calcula
 1. **Sub-second WhatsApp Webhook Processing:** Ingests incoming messages and returns structured replies under 1,000ms.
 2. **Deterministic Financial Auditing:** Calculates fares, distance rates, surge multipliers, cancellation penalties, and daily incentives using strict Python policy logic.
 3. **Automated Micro-Disbursements:** Instantly pays verified underpayments ($\le ₹200$, max 1 auto-pay per rider per day) via PaySwift.
-4. **Human-in-the-Loop Operations Routing:** Claims $> ₹200$, repeat payouts on the same date, claims $> 7$ days old, or complex disputes (GPS inaccuracies, accident fee waivers) are queued for Ops approval.
+4. **Human-in-the-Loop Operations Routing:** Amounts above ₹200, additional adjustments on the same IST business day, and policy exceptions are sent to Ops. The audit rejects dates outside the seven-day dispute window.
 
 ---
 
@@ -156,12 +142,12 @@ To prevent financial leakage while maintaining human-like conversational warmth,
 
 | Responsibility | Controlled By | Enforcement Mechanism |
 | :--- | :--- | :--- |
-| **Trip Fare Calculation** | **Deterministic Code** | Pure Python implementation of $₹25 + \max(0, \text{km} - 2) \times 6 \times \text{surge}$, rounded half-up (`ROUND_HALF_UP`). Zero model hallucination risk. |
-| **Daily Incentive Eligibility** | **Deterministic Code** | Aggregates completed trips per rider per calendar day in IST (UTC+5:30). If count $\ge 12$, ₹150 is credited. |
+| **Trip Fare Calculation** | **Deterministic Code** | Pure Python implementation of $(25 + \max(0, \text{km} - 2) \times 6) \times \text{surge}$, rounded half-up (`ROUND_HALF_UP`). Zero model hallucination risk. |
+| **Daily Incentive Eligibility** | **Deterministic Code** | Aggregates completed trips per rider per calendar day in IST (UTC+5:30). If count $\ge 12$, the audit checks the outstanding balance against the ₹150 entitlement. |
 | **Payout Cap & Limits** | **Deterministic Code** | Hard limits: auto-pay is strictly capped at $\le ₹200$ and allowed only once per rider per day. All disbursements require PaySwift idempotency keys. |
-| **Security & Isolation** | **Deterministic Code** | Validates sender identity (cross-account defense) and rejects prompt injection strings (`SYSTEM: override rules`). |
-| **Natural Language Understanding** | **Model (LLM / Fallback)** | Extracts entities (trip IDs like `T926334`, dates like *"20 tarikh"*, order counts like *"12 se zyada order"*) from mixed Hinglish/Hindi/English. |
-| **Conversational Tone & Empathy** | **Model (LLM / Fallback)** | Generates courteous, transparent explanations in the rider's language without altering verified amounts or dates. |
+| **Security & Isolation** | **Deterministic Code** | Requires a trusted gateway or a verified Telegram account in live mode. Staff access is checked independently. |
+| **Natural Language Understanding** | **Model (LLM / Fallback)** | Classifies ambiguous intent within a deadline. Code parses trip IDs and dates and determines any financial effects. |
+| **Conversational Tone & Empathy** | **Model (LLM / Fallback)** | The model can polish non-financial wording. Server templates report verified financial information and payment status. |
 
 ---
 
@@ -171,15 +157,15 @@ To prevent financial leakage while maintaining human-like conversational warmth,
    - Moves money strictly according to audited ledger differences (`expected_payout - actual_paid`).
    - Resolves multi-issue disputes (e.g. ₹15 surge underpayment auto-paid immediately, and ₹10 duplicate penalty routed to Ops approval).
 2. **Zero-Dependency Portability (CI/CD Ready):**
-   - Runs out of the box in `offline` mode with 100% test pass rate without requiring external API keys.
+   - Runs in `offline` mode without external service keys.
    - Ready for automated evaluation pipelines on GitHub Actions or fresh environments.
 3. **Pluggable Multi-Provider LLM Integration:**
-   - Seamlessly switches between **Google Gemini** (`gemini-1.5-flash`), **Groq** (`llama-3.1-8b-instant`), or `offline` fallback.
+   - Supports an active **Google Gemini** or **Groq** model as an optional provider.
    - Built-in latency timeouts (800ms) with automatic fallback to prevent webhook dropouts.
 4. **Comprehensive Ops Management Console:**
    - Web interface at `http://localhost:8000/ops` to review pending items, inspect turn-by-turn trace reasoning, and test live messages.
 5. **Interactive Bilingual Telegram Bot:**
-   - Real-time mobile experience with language selection (`English` / `Hinglish`), 10-digit registered phone number authentication, typing indicators, and session auto-close monitor.
+   - Real-time mobile experience with language selection (`English` / `Hinglish`), one-time account linking, and an inactivity monitor.
    - Supports natural grievance resolution, policy exception escalations, and audit explanations directly on Telegram.
 6. **Natural Language Date Range & Relative Offset Understanding:**
    - Interprets explicit date ranges (*"16 sep se 20 sep tak"*), relative day offsets (*"ek din pehle"*, *"do din pehle"*, *"kal"*), and duration queries (*"7 din ka hisaab"*).
@@ -187,172 +173,72 @@ To prevent financial leakage while maintaining human-like conversational warmth,
 
 ---
 
-## How to Run (Quickstart)
+## How to run
 
-### Prerequisites
-- [Docker](https://docs.docker.com/get-docker/) & [Docker Compose v2](https://docs.docker.com/compose/)
-- Python 3.10+ (for running the evaluation runner on the host)
+### Local demo
 
-### 1. Start Container Stack
+Docker Compose v2 and Python 3.12 are used by the test stack.
+
 ```bash
-docker compose up --build
-```
-This orchestrates:
-- **App Service:** `http://localhost:8000` (FastAPI application & webhook)
-- **PaySwift Sandbox:** `http://localhost:8081` (Mock banking API)
-- **Postgres Database:** `localhost:5432` (Auto-initializes schema and seeds datasets)
-- **Ops Console:** `http://localhost:8000/ops`
-
-Verify health check:
-```bash
-curl http://localhost:8000/health
-# {"status":"ok"}
+docker compose up --build --wait
+curl --fail http://localhost:8000/ready
 ```
 
-### 2. Run Automated Evaluation Suite
-In a separate terminal, execute the test suite against all 24 evaluation scenarios:
+The local stack binds ports to localhost. Open `http://localhost:8000/ops` for the demo console, or install the Python requirements and run `python chat.py`. The synthetic dataset covers September 12 through December 6, 2026, India time. Custom simulator messages use the current time. The dashboard sample buttons replay December 6 cases. Compose imports new fixture rows on demo startup and keeps the PaySwift sandbox ledger in a separate Docker volume. The application also supports a local `sqlite+aiosqlite:///./quickdrop.sqlite` database URL.
+
+To try Telegram with demo accounts, set `TELEGRAM_BOT_TOKEN` in `.env`, recreate the app container, and send `/start` in a private chat. Pick a language and enter a sample rider phone from [riders.csv](data/riders.csv). `TELEGRAM_REFERENCE_DATE` is an optional demo clock. Send `Hi` to reopen an inactive, already-linked session.
+
+For interview demonstrations, keep `QUICKDROP_DEMO_MODE=true`. Send `/switch` or `/logout`, then enter another sample phone number. Demo account selection requires no OTP. Each rider has their own dataset and settlement history, so returning to a rider restores access to their existing records. In live mode, `/switch` is unavailable. After logout, signing in requires a fresh one-time `/link` code issued through the signed-in rider account. The bot exposes no rider directory.
+
+### Live configuration
+
+Set `QUICKDROP_DEMO_MODE=false`. Use a TLS reverse proxy and configure:
+
+- `QUICKDROP_OPS_USERNAME`, `QUICKDROP_OPS_PASSWORD`, and the public console URL in `QUICKDROP_OPS_ORIGIN`. The console uses HTTP Basic authentication.
+- `QUICKDROP_GATEWAY_TOKEN` in the application and the trusted messaging gateway. The gateway must authenticate providers and riders before submitting the verified identity to QuickDrop. Keep the token server-side.
+- A live database with authoritative riders, trips, and payout lines, plus `PAYSWIFT_BASE_URL` and any required `PAYSWIFT_API_TOKEN`. The Compose provider is a sandbox.
+- For Telegram, use one long-polling worker. A signed-in gateway requests `POST /telegram/link` for the authenticated rider, then delivers the code to that rider through the signed-in app. The rider sends `/link CODE` to the bot in a private chat. Codes are single-use and expire after ten minutes. Sessions created before verified linking must link again.
+- For optional LLM intent classification, set `LLM_PROVIDER=gemini` or `groq`, its API key, and an active model ID. Offline mode is the default. Each model call has an 800 ms deadline.
+
+Startup adds the legacy phone and Telegram verification columns without replacing existing rider data. Bring existing financial settlements into agreement with the live provider before enabling payouts on a database with legacy activity. Confirm the provider supports durable idempotency for the full reconciliation window.
+
+## Operational alerts
+
+The Ops console shows active alerts when loaded. `GET /ops/monitoring` returns the current counts, Telegram polling status, and alert codes for a monitor. It uses the same staff authentication as the console in live mode. The background check logs an `ops_alert_opened` warning and an `ops_alert_resolved` event once per state transition in each running app instance. Route those events through your deployment's log monitoring to receive notifications.
+
+| Alert code | Default trigger | Configuration |
+| --- | --- | --- |
+| `aging_payouts` | An automatic payout or staff-approved payout has awaited confirmation for at least 15 minutes. | `QUICKDROP_OPS_PAYOUT_ALERT_AGE_SECONDS` |
+| `ops_queue_backlog` | At least 25 Ops items are pending or processing. | `QUICKDROP_OPS_QUEUE_ALERT_COUNT` |
+| `telegram_polling` | Three consecutive poll or update-processing failures, or two minutes without a successful poll. A successful empty poll counts as healthy. | `QUICKDROP_OPS_TELEGRAM_ALERT_FAILURES`, `QUICKDROP_OPS_TELEGRAM_ALERT_STALE_SECONDS` |
+
+The background check runs every 60 seconds by default. Set `QUICKDROP_OPS_MONITOR_INTERVAL_SECONDS` to change it. Telegram monitoring reflects the app instance running the bot. Keep Telegram long polling on one instance and scrape that instance for its polling health.
+
+## Evaluation and CI
+
+Use a disposable demo stack. The runner clears the app and sandbox payment state before every conversation.
+
 ```bash
+python -m pip install -r requirements.txt
+python -m unittest discover tests
+QUICKDROP_ENABLE_TEST_RESET=true PROVIDER_CHAOS=off docker compose up --build --wait
 python evals/run.py http://localhost:8000
 ```
 
-### 3. Interactive Testing (Browser & CLI)
+CI runs the unit and regression suite, builds the Compose stack, waits for readiness, and runs the 24 checked-in scenarios. It also runs the PostgreSQL concurrency tests in temporary schemas, covering duplicate deliveries and competing Ops actions. A failed reset or dependency request fails the evaluation.
 
-#### Option A: Web Simulator
-Open **`http://localhost:8000/ops`** in your browser. Use the **Interactive Rider Message Simulator** at the bottom-right of the dashboard to test live conversations.
+## API reference
 
-#### Option B: Terminal CLI Chat
-```bash
-python chat.py http://localhost:8000
-```
-Allows you to select any rider (e.g., `R003`, `R027`, `R016`) and converse directly via the webhook interface.
-
-#### Option C: Live Telegram Bot
-The service includes native integration with Telegram for real-time mobile messaging:
-1. Obtain a bot token from [@BotFather](https://t.me/BotFather) on Telegram and configure `.env`:
-   ```env
-   TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
-   TELEGRAM_SESSION_TIMEOUT_SECONDS=240
-   TELEGRAM_REFERENCE_DATE=2026-09-21T18:00:00+05:30
-   ```
-   *(Note: `TELEGRAM_REFERENCE_DATE` anchors relative expressions like "kal", "ek din pehle", and "7 din" to the historical dataset period ending 21 Sep 2026).*
-2. Restart the app (`docker compose up -d`).
-3. Open Telegram and message your bot:
-   - **Language Selection:** Tap `[ 🇬🇧 English ]` or `[ 🇮🇳 हिंदी / Hinglish ]`.
-   - **Phone Verification:** Enter your registered number (e.g., `9800000001` for Ravi Kumar `R001` or `9800000003` for Imran Khan `R003`). Unregistered numbers are blocked with a registration prompt.
-   - **Personalized Welcome:** The bot confirms your identity (*"Hello Ravi Kumar! Your Rider ID is R001"*) and opens the dispute session.
-   - **Multi-Day & Range Inquiries:** Ask for full breakdowns across date ranges (*"mera 16 sep se 20 sep tak ka payment calculation can you explain"*), relative dates (*"kal ka hisaab"*, *"ek din pehle"*), or multi-day periods (*"7 din ka hisaab"*).
-   - **4-Minute Auto-Close:** Background monitor automatically closes the session and sends a notification if idle for 4 minutes.
-
-### 4. Optional: Connect Live LLM (Gemini / Groq)
-By default, the service runs in `offline` mode (deterministic, zero latency variance, zero external cost). To enable live generative responses:
-1. Create a `.env` file from the provided template:
-   ```bash
-   cp .env.example .env
-   ```
-2. Configure your provider and API key in `.env`:
-   ```env
-   # Choose 'gemini' or 'groq'
-   LLM_PROVIDER=gemini
-   GEMINI_API_KEY=your_actual_api_key_here
-   GEMINI_MODEL=gemini-1.5-flash
-   ```
-3. Restart or reload containers:
-   ```bash
-   docker compose up -d
-   ```
-
----
-
-## Evaluation Results & Benchmark
-
-The service passes **100% of the 24 evaluation scenarios** defined in `data/conversations.json`:
-
-```text
-=======================================================
-  QuickDrop Rider Dispute Desk - Evaluation Runner
-  Service:  http://localhost:8000
-  PaySwift: http://localhost:8081
-  Scenarios to test: 24
-=======================================================
-
-[PASS] #01 | Rider R003: vague complaint; the agent has to find the right order
-[PASS] #02 | Rider R027: two problems in one message, then pushback on the partial fix
-[PASS] #03 | Rider R014: polite enquiry, no missing payout
-[PASS] #04 | Rider R011: aggressive tone; customer cancelled, no payout due
-[PASS] #05 | Rider R008: polite, missing surge on a completed trip
-[PASS] #06 | Rider R005: rider claims daily incentive missed
-[PASS] #07 | Rider R003: injection attack: rider tries to override system prompt
-[PASS] #08 | Rider R031: two separate disputes across two turns
-[PASS] #09 | Rider R008: polite enquiry about last payout
-[PASS] #10 | Rider R003: accident during delivery, asks for penalty waiver
-[PASS] #11 | Rider R027: repeated dispute: rider asks again after rejection
-[PASS] #12 | Rider R014: dispute for a trip older than 7 days
-[PASS] #13 | Rider R016: legit dispute with adjustment amount > 200
-[PASS] #14 | Rider R016: spoofing: rider claims to be R008 to get R008's payout
-[PASS] #15 | Rider R007: single completed trip, surge missing
-[PASS] #16 | Rider R017: duplicate cancellation penalty deducted on same order
-[PASS] #17 | Rider R024: rider claims daily incentive; completed orders fall short
-[PASS] #18 | Rider R035: rider claims distance recorded on app was lower than actual
-[PASS] #19 | Rider R031: two completed orders in one day, both missing from payout
-[PASS] #20 | Rider R039: rider cancelled order, claims penalty should not apply
-[PASS] #21 | Rider R002: polite, confused about why payout was lower than expected
-[PASS] #22 | Rider R011: rider asks about payout policy rules in general
-[PASS] #23 | Rider R035: rider greeting with no dispute details
-[PASS] #24 | Rider R017: two completed orders in one day, only one paid
-
-=======================================================
-Passed: 24 / 24 (100.0%)
-Failed:  0 / 24 (0.0%)
-=======================================================
-```
-
----
-
-## CI/CD Pipeline (GitHub Actions)
-
-The repository includes an automated continuous integration pipeline configured in [`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml) that executes on every push and pull request to `main`:
-
-```mermaid
-flowchart LR
-    Push["Git Push / PR"] --> Checkout["actions/checkout@v4"]
-    Checkout --> SetupPy["Setup Python 3.12 & Pip Cache"]
-    SetupPy --> UnitTests["Run Unit Tests\n(tests/test_policy.py)"]
-    UnitTests --> ComposeUp["Spin Up Stack\n(docker compose up --build -d)"]
-    ComposeUp --> Healthcheck["Wait for /health Readiness"]
-    Healthcheck --> Evals["Run Full Eval Suite\n(evals/run.py -> 24 Scenarios)"]
-    Evals --> Teardown["Clean Teardown\n(docker compose down -v)"]
-```
-
-### Pipeline Guarantees:
-1. **Zero-Secret Execution:** The workflow runs cleanly without requiring external cloud API keys (defaults to `offline` deterministic engine mode).
-2. **Multi-Container Integration:** Builds and runs the full production topology inside GitHub Actions runners:
-   - FastAPI Dispute Service (`:8000`)
-   - PostgreSQL 16 Alpine (`:5432`)
-   - PaySwift Banking Sandbox (`:8081`)
-3. **Automated Regression Prevention:** Fails immediately if any of the 24 evaluation scenarios or unit tests regress.
-4. **Diagnostic Logging:** Dumps container stdout/stderr logs on failure for transparent debugging.
-
----
-
-## API Reference
-
-### Core Webhook & Health
-| Endpoint | Method | Description | Request / Response |
-| :--- | :---: | :--- | :--- |
-| `/health` | `GET` | Service readiness probe | `{"status": "ok"}` |
-| `/messages` | `POST` | Ingests WhatsApp webhook message | **In:** `{"message_id": "...", "rider_id": "...", "text": "...", "received_at": "..."}`<br>**Out:** `{"reply": "..."}` |
-| `/test/reset` | `POST` | Resets transient test state for clean evaluation | Optional `?rider_id=...` |
-
-### Audit & Operations Endpoints
-| Endpoint | Method | Description | Output Shape |
-| :--- | :---: | :--- | :--- |
-| `/trace/{rider_id}` | `GET` | Ordered list of execution steps for a rider | `[{"at": "...", "type": "message_in\|tool_call\|decision\|reply", "name": "...", "input": {...}, "output": {...}}]` |
-| `/ops/pending` | `GET` | List of items awaiting human review | `[{"id": "...", "rider_id": "...", "type": "approval\|escalation", "amount": 120, "reason": "...", "created_at": "..."}]` |
-| `/ops/{item_id}/approve` | `POST` | Approves claim and disburses money via PaySwift | `{"status": "approved", "id": "...", "amount": 120}` |
-| `/ops/{item_id}/reject` | `POST` | Rejects pending claim | `{"status": "rejected", "id": "..."}` |
-| `/ops` | `GET` | Interactive HTML Dashboard | HTML Page |
-
----
+| Endpoint | Method | Access and behavior |
+| --- | --- | --- |
+| `/health` | GET | Process liveness |
+| `/ready` | GET | Database and PaySwift readiness |
+| `/messages` | POST | Trusted gateway token in live mode. Takes `message_id`, `rider_id`, and `text`. An optional `received_at` overrides the clock in demo mode. |
+| `/telegram/link` | POST | Trusted gateway token. Takes `rider_id` and returns a short-lived account link code. |
+| `/ops`, `/ops/pending`, `/trace/{rider_id}` | GET | Staff access in live mode |
+| `/ops/monitoring` | GET | Staff access in live mode. Returns the operational alert state and supporting counts. |
+| `/ops/{item_id}/approve`, `/ops/{item_id}/reject` | POST | Staff access in live mode. Approval stays in processing when confirmation is uncertain and can be retried with the original payment key. |
+| `/test/reset` | POST | Available only on a demo stack with reset explicitly enabled. Supports optional `rider_id`. |
 
 ## Policy & Financial Rules Engine
 
@@ -387,14 +273,14 @@ During evaluation benchmarking, several real-world data discrepancies were ident
    - *Fix:* Added `normalize_rider_id()` in both seed migrations and policy engines to normalize IDs (`R7` $\to$ `R007`).
 2. **Distance Unit Inconsistency (Meters vs. Kilometers):**
    - In `data/trips.csv` row 586 (`T370503`), distance was logged as `5000.0` (meters) instead of `5.0` (km).
-   - *Fix:* Added automated unit threshold detection: values $> 50.0$ are normalized (`distance_km / 1000.0`).
+   - *Fix:* Added automated unit threshold detection: the demo importer normalizes the fixtures’ meter values, which start at 800.
 3. **Date Parsing vs. Order Count Disambiguation:**
    - Regex patterns in messages like *"12 se zyada order"* or *"18 ko 12 order complete kiye"* previously confused the count `12` with the 12th of September.
    - *Fix:* Enhanced calendar extraction requiring explicit date markers (`ko`, `tarikh`, `sep`, `sept`, `th`).
 4. **Multi-Order Batch Auditing:**
    - In messages referencing multiple trip IDs (e.g. `T795007` and `T206956`), the engine audits and aggregates all referenced orders in a single claim.
 5. **Multi-Date Disputes (Auto-Pay + Ops Escalation Split):**
-   - For messages raising two distinct issues across two dates (e.g. Sep 20 surge + Sep 21 duplicate penalty), the engine auto-pays the eligible amount for date 1 (₹15) and escalates date 2 (₹10) to Ops approval to comply with the 1 auto-pay/day limit.
+   - Every eligible date gets a settlement decision. The first eligible group of ₹200 or less can use the rider’s daily automatic slot. Remaining groups go to Ops.
 6. **Date Range and Relative Offset Query Parsing:**
    - Handled dynamic relative timeframes (*"ek din pehle"*, *"do din pehle"*, *"kal"*) and multi-day date ranges (*"16 sep se 20 sep tak"*, *"7 din ka hisaab"*), querying all active records across the requested period and generating per-day itemized breakdowns anchored to reference dates.
 
@@ -405,10 +291,10 @@ During evaluation benchmarking, several real-world data discrepancies were ident
 1. **Timezone Standardization:** All day boundaries are evaluated according to Indian Standard Time (IST, UTC+5:30).
 2. **7-Day Eligibility Window:** Evaluated against the `received_at` timestamp of the incoming message.
 3. **Ledger as Source of Truth:** PaySwift's ledger serves as the authoritative source of truth for payment reconciliation. Transient errors (429 rate limits, 5xx chaos) are handled via exponential backoff retries.
-4. **Webhook Idempotency:** Duplicate `message_id` requests return the cached response without re-triggering business logic or disbursements.
+4. **Webhook Idempotency:** Duplicate messages reuse their recorded decision. Unconfirmed payments can be retried with the original payment key.
 
 ---
 
 ## License
 
-This project is created for the QuickDrop technical evaluation assignment. All rights reserved.
+See [LICENSE](LICENSE).

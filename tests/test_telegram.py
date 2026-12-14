@@ -82,10 +82,6 @@ class TestTelegramClient(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(agent_orchestrator.is_calculation_query("formula kya hai"))
         self.assertFalse(agent_orchestrator.is_calculation_query("hello bhai"))
 
-    def test_telegram_reference_date_default(self):
-        from app.config import settings
-        self.assertEqual(settings.TELEGRAM_REFERENCE_DATE, "2026-09-21T18:00:00+05:30")
-
     def test_date_range_and_relative_parsing(self):
         from datetime import date
         from app.agent import agent_orchestrator

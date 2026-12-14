@@ -9,6 +9,8 @@ from sqlalchemy import (
     Date,
     JSON,
     Text,
+    Boolean,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import declarative_base
 
@@ -51,8 +53,9 @@ class OpsItem(Base):
     type = Column(String(32), nullable=False)  # approval, escalation
     amount = Column(Integer, nullable=True)
     reason = Column(Text, nullable=False)
-    status = Column(String(32), default="pending", index=True)  # pending, approved, rejected
+    status = Column(String(32), default="pending", index=True)  # pending, processing, approved, rejected
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    processing_started_at = Column(DateTime(timezone=True), nullable=True)
 
 class TraceStep(Base):
     __tablename__ = "trace_steps"
@@ -77,9 +80,42 @@ class TelegramDriverSession(Base):
     __tablename__ = "telegram_driver_sessions"
 
     chat_id = Column(String(64), primary_key=True, index=True)
+    verified_identity = Column(Boolean, default=False, nullable=False)
     rider_id = Column(String(32), index=True, nullable=False)
     phone_number = Column(String(32), nullable=False)
     preferred_language = Column(String(16), default="hi", nullable=False)  # 'en' or 'hi'
     status = Column(String(32), default="active", nullable=False)  # 'active' or 'closed'
     last_active_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+
+
+
+class AutoSettlement(Base):
+    __tablename__ = "auto_settlements"
+    __table_args__ = (UniqueConstraint("rider_id", "business_date"),)
+
+    message_id = Column(String(64), primary_key=True)
+    rider_id = Column(String(32), nullable=False, index=True)
+    business_date = Column(Date, nullable=False)
+    amount = Column(Integer, nullable=False)
+    payment_key = Column(String(64), nullable=False, unique=True)
+    reference = Column(String(255), nullable=False)
+    confirmed_reply = Column(Text, nullable=False)
+    status = Column(String(16), nullable=False, default="pending", index=True)
+    next_attempt_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class DisputeClaim(Base):
+    __tablename__ = "dispute_claims"
+
+    key = Column(String(64), primary_key=True)
+    rider_id = Column(String(32), nullable=False, index=True)
+    ops_item_id = Column(String(64), index=True, nullable=True)
+
+
+class TelegramLinkCode(Base):
+    __tablename__ = "telegram_link_codes"
+
+    code_hash = Column(String(64), primary_key=True)
+    rider_id = Column(String(32), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)

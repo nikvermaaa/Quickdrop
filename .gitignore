@@ -16,7 +16,6 @@ __pycache__/
 *.so
 
 # CRITICAL: Preserve PaySwift sandbox compiled binary (required by assignment)
-!payswift/server.pyc
 
 # Virtual Environments
 .venv/

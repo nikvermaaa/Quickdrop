@@ -2,7 +2,6 @@
 import sys
 import uuid
 import httpx
-from datetime import datetime, timezone
 
 def main():
     service_url = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
@@ -40,7 +39,6 @@ def main():
                 "message_id": f"manual-{uuid.uuid4().hex[:10]}",
                 "rider_id": rider_id,
                 "text": text,
-                "received_at": "2026-09-22T09:05:00+05:30",
             }
 
             resp = client.post("/messages", json=msg_payload)

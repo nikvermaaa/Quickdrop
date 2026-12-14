@@ -1,9 +1,19 @@
-# QuickDrop Rider Dispute Desk
+# Local QuickDrop development and evaluation stack.
 services:
   payswift:
     build: ./payswift
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - paydata:/var/lib/payswift
+    environment:
+      QUICKDROP_ENABLE_TEST_RESET: ${QUICKDROP_ENABLE_TEST_RESET:-false}
+      PROVIDER_CHAOS: ${PROVIDER_CHAOS:-off}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   postgres:
@@ -13,7 +23,7 @@ services:
       POSTGRES_PASSWORD: quickdrop
       POSTGRES_DB: quickdrop_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -27,28 +37,45 @@ services:
     build: .
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./app:/app/app
       - ./data:/app/data
     environment:
-      PORT: 8000
       DATABASE_URL: postgresql+asyncpg://quickdrop:quickdrop@postgres:5432/quickdrop_db
-      PAYSWIFT_BASE_URL: http://payswift:8081
+      PAYSWIFT_BASE_URL: ${PAYSWIFT_BASE_URL-http://payswift:8081}
+      PAYSWIFT_API_TOKEN: ${PAYSWIFT_API_TOKEN:-}
+      QUICKDROP_DEMO_MODE: ${QUICKDROP_DEMO_MODE:-true}
+      QUICKDROP_ENABLE_TEST_RESET: ${QUICKDROP_ENABLE_TEST_RESET:-false}
+      QUICKDROP_OPS_USERNAME: ${QUICKDROP_OPS_USERNAME:-ops}
+      QUICKDROP_OPS_PASSWORD: ${QUICKDROP_OPS_PASSWORD:-}
+      QUICKDROP_OPS_ORIGIN: ${QUICKDROP_OPS_ORIGIN:-}
+      QUICKDROP_GATEWAY_TOKEN: ${QUICKDROP_GATEWAY_TOKEN:-}
+      QUICKDROP_OPS_MONITOR_INTERVAL_SECONDS: ${QUICKDROP_OPS_MONITOR_INTERVAL_SECONDS:-60}
+      QUICKDROP_OPS_PAYOUT_ALERT_AGE_SECONDS: ${QUICKDROP_OPS_PAYOUT_ALERT_AGE_SECONDS:-900}
+      QUICKDROP_OPS_QUEUE_ALERT_COUNT: ${QUICKDROP_OPS_QUEUE_ALERT_COUNT:-25}
+      QUICKDROP_OPS_TELEGRAM_ALERT_FAILURES: ${QUICKDROP_OPS_TELEGRAM_ALERT_FAILURES:-3}
+      QUICKDROP_OPS_TELEGRAM_ALERT_STALE_SECONDS: ${QUICKDROP_OPS_TELEGRAM_ALERT_STALE_SECONDS:-120}
       LLM_PROVIDER: ${LLM_PROVIDER:-offline}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-1.5-flash}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_SESSION_TIMEOUT_SECONDS: ${TELEGRAM_SESSION_TIMEOUT_SECONDS:-240}
-      TELEGRAM_REFERENCE_DATE: ${TELEGRAM_REFERENCE_DATE:-2026-09-21T18:00:00+05:30}
+      TELEGRAM_REFERENCE_DATE: ${TELEGRAM_REFERENCE_DATE:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     depends_on:
       postgres:
         condition: service_healthy
       payswift:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
   pgdata:
+  paydata:

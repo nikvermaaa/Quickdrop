@@ -1,85 +1,68 @@
+"""Bounded PaySwift requests with a stable caller-supplied payout key."""
+
 import asyncio
-import uuid
 import logging
-from typing import List, Dict, Any, Optional
+
 import httpx
+
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+RETRYABLE_CODES = {429, 500, 502, 503, 504}
+
 
 class PaySwiftClient:
-    def __init__(self, base_url: Optional[str] = None):
+    def __init__(self, base_url=None):
         self.base_url = (base_url or settings.PAYSWIFT_BASE_URL).rstrip("/")
+        self.headers = (
+            {"Authorization": f"Bearer {settings.PAYSWIFT_API_TOKEN}"}
+            if settings.PAYSWIFT_API_TOKEN else {}
+        )
 
-    async def check_health(self) -> bool:
+    async def check_health(self):
+        if not self.base_url:
+            return False
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                res = await client.get(f"{self.base_url}/health")
-                return res.status_code == 200
-        except Exception as e:
-            logger.warning(f"PaySwift health check failed: {e}")
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(f"{self.base_url}/health", headers=self.headers)
+                return response.status_code == 200
+        except httpx.HTTPError:
             return False
 
-    async def get_payouts(self, rider_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        url = f"{self.base_url}/v1/payouts"
-        params = {"rider_id": rider_id} if rider_id else {}
-        for attempt in range(4):
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    res = await client.get(url, params=params)
-                    if res.status_code == 200:
-                        data = res.json()
-                        if isinstance(data, list):
-                            return data
-                        return data.get("data") or data.get("payouts") or []
-                    elif res.status_code in (429, 500, 502, 503, 504):
-                        await asyncio.sleep(0.2 * (2 ** attempt))
-                        continue
-                    else:
-                        logger.error(f"PaySwift GET /v1/payouts error: {res.status_code} {res.text}")
-                        return []
-            except Exception as e:
-                logger.warning(f"PaySwift GET /v1/payouts attempt {attempt+1} failed: {e}")
-                await asyncio.sleep(0.2 * (2 ** attempt))
-        return []
-
-    async def create_payout(
-        self,
-        rider_id: str,
-        amount: int,
-        reference: str,
-        idempotency_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        url = f"{self.base_url}/v1/payouts"
-        key = idempotency_key or str(uuid.uuid4())
-        headers = {
-            "Content-Type": "application/json",
-            "Idempotency-Key": key,
-        }
-        payload = {
-            "rider_id": rider_id,
-            "amount": int(amount),
-            "reference": str(reference),
-        }
-
-        for attempt in range(5):
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    res = await client.post(url, json=payload, headers=headers)
-                    if res.status_code in (200, 201):
-                        return res.json()
-                    elif res.status_code in (429, 500, 502, 503, 504):
+    async def create_payout(self, rider_id, amount, reference, idempotency_key):
+        if not self.base_url:
+            return {"error": "PaySwift is not configured"}
+        headers = {**self.headers, "Idempotency-Key": idempotency_key}
+        payload = {"rider_id": rider_id, "amount": amount, "reference": reference}
+        try:
+            async with asyncio.timeout(8.0), httpx.AsyncClient(timeout=3.0) as client:
+                for attempt in range(3):
+                    try:
+                        response = await client.post(
+                            f"{self.base_url}/v1/payouts", json=payload, headers=headers,
+                        )
+                    except httpx.TransportError:
+                        response = None
+                    if response is not None:
+                        if response.status_code in (200, 201):
+                            data = response.json()
+                            if (
+                                isinstance(data, dict)
+                                and isinstance(data.get("payout_id"), str) and data["payout_id"]
+                                and data.get("rider_id") == rider_id
+                                and type(data.get("amount")) is int and data["amount"] == amount
+                                and data.get("status") in ("processed", "paid")
+                            ):
+                                return data
+                            return {"error": "PaySwift returned an unconfirmed payout response"}
+                        if response.status_code not in RETRYABLE_CODES:
+                            if response.status_code != 409 or response.json().get("error") != "request_in_progress":
+                                return {"error": f"PaySwift returned HTTP {response.status_code}"}
+                    if attempt < 2:
                         await asyncio.sleep(0.25 * (2 ** attempt))
-                        continue
-                    elif res.status_code == 409:
-                        return res.json()
-                    else:
-                        logger.error(f"PaySwift POST /v1/payouts failed {res.status_code}: {res.text}")
-                        return {"error": f"HTTP {res.status_code}: {res.text}"}
-            except Exception as e:
-                logger.warning(f"PaySwift POST /v1/payouts attempt {attempt+1} failed: {e}")
-                await asyncio.sleep(0.25 * (2 ** attempt))
+        except (TimeoutError, httpx.HTTPError, ValueError, AttributeError):
+            logger.info("PaySwift confirmation could not be obtained")
+        return {"error": "PaySwift is unavailable or the payout was not confirmed"}
 
-        return {"error": "PaySwift service unreachable or timed out after retries"}
 
 payswift_client = PaySwiftClient()
